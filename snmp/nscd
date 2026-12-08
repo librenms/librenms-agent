@@ -1,0 +1,390 @@
+#!/usr/bin/env perl
+
+#Copyright (c) 2026, Zane C. Bowers-Hadley
+#All rights reserved.
+#
+#Redistribution and use in source and binary forms, with or without modification,
+#are permitted provided that the following conditions are met:
+#
+#   * Redistributions of source code must retain the above copyright notice,
+#    this list of conditions and the following disclaimer.
+#   * Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+#THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+#ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+#WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+#IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+#INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+#BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+#DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+#LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+#OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+#THE POSSIBILITY OF SUCH DAMAGE.
+
+use warnings;
+use strict;
+
+=head1 NAME
+
+nscd - LibreNMS JSON style SNMP extend for monitoring glibc nscd
+
+=head1 VERSION
+
+0.1.0
+
+=cut
+
+our $VERSION = '0.1.0';
+
+=head1 SYNOPSIS
+
+nscd [B<-b>] [B<-f> <file>] [B<-n> <nscd>] [B<-o> <output file> [B<-q>]]
+
+=head1 SNMPD CONFIG
+
+nscd only hands out stats to root or to the user named by stat-user in
+nscd.conf. So either set stat-user to the user snmpd runs as...
+
+    # nscd.conf
+    stat-user Debian-snmp
+
+    # snmpd.conf
+    extend nscd /etc/snmp/extends/nscd -b
+
+Or run it from cron as root...
+
+    # cron
+    */5 * * * * root /etc/snmp/extends/nscd -b -q -o /var/cache/nscd.json.snmp
+
+    # snmpd.conf
+    extend nscd /bin/cat /var/cache/nscd.json.snmp
+
+=head1 REQUIREMENTS
+
+This is for the glibc nscd on Linux. The output of unscd and of the
+FreeBSD nscd is not understood.
+
+=head1 FLAGS
+
+=head2 -b
+
+Use gzip+base64 LibreNMS style compression.
+
+=head2 -f <file>
+
+Parse a saved copy of the output of 'nscd -g' instead of running it.
+
+=head2 -n <nscd>
+
+The nscd binary to run. Defaults to 'nscd', searched for in PATH with
+/usr/sbin and /sbin added to it.
+
+=head2 -o <output file>
+
+Also write the output to this file. The write is atomic.
+
+=head2 -q
+
+Do not print to stdout. Requires -o.
+
+=head1 OUTPUT
+
+    {
+      "data": {
+        "server": {
+          "client_waits": 0,
+          "debug_level": 0,
+          "max_threads": 32,
+          "paranoia": 0,
+          "reload_count": 5,
+          "restart_interval": 3600,
+          "runtime": 134,
+          "threads": 5
+        },
+        "caches": {
+          "passwd": {
+            "alloc_failed": 0,
+            "cached": 12,
+            ...
+          },
+          "group": { ... },
+          "hosts": { ... },
+          "services": { ... },
+          "netgroup": { ... }
+        }
+      },
+      "error": 0,
+      "errorString": "",
+      "version": 1
+    }
+
+Booleans are 1 or 0. Lines older or newer glibc versions lack or add are
+respectively missing or ignored. Which caches are present depends on the
+nscd build.
+
+Server keys...
+
+- client_waits :: Requests that had to queue as all threads were busy. Counter.
+
+- debug_level :: The debug level nscd was started with.
+
+- max_threads :: The max-threads setting.
+
+- paranoia :: If paranoia mode is enabled.
+
+- reload_count :: The reload-count setting.
+
+- restart_interval :: The restart-interval setting, in seconds.
+
+- runtime :: Seconds nscd has been running. Dropping means it restarted,
+  resetting all counters.
+
+- threads :: Current number of threads.
+
+Cache keys...
+
+- alloc_failed :: Memory allocations that failed. Counter.
+
+- cached :: Current number of cached values.
+
+- check_file :: If the source file, such as /etc/passwd, is checked for changes.
+
+- enabled :: If the cache is enabled.
+
+- hit_rate :: Lifetime cache hit rate in percent, as a whole number.
+
+- max_cached :: Highest number of cached values seen.
+
+- max_chain_len :: Longest hash chain searched.
+
+- neg_hits :: Cache hits on negative entries. Counter.
+
+- neg_misses :: Cache misses on negative entries. Counter.
+
+- neg_ttl :: Seconds negative entries live.
+
+- persistent :: If the cache is persistent across restarts.
+
+- pool_total :: Total data pool size in bytes.
+
+- pool_used :: Used data pool size in bytes.
+
+- pos_hits :: Cache hits on positive entries. Counter.
+
+- pos_misses :: Cache misses on positive entries. Counter.
+
+- pos_ttl :: Seconds positive entries live.
+
+- rdlock_delays :: Times a read lock had to wait. Counter.
+
+- shared :: If the cache is shared with clients via mmap.
+
+- suggested_size :: The suggested-size setting.
+
+- wrlock_delays :: Times a write lock had to wait. Counter.
+
+=head1 INSTALL
+
+Debian...
+
+    apt-get install libjson-perl libmime-base64-perl libfile-slurp-perl
+
+From source...
+
+    cpanm JSON MIME::Base64 File::Slurp
+
+=cut
+
+use Getopt::Long;
+use JSON;
+use MIME::Base64;
+use IO::Compress::Gzip qw(gzip $GzipError);
+use File::Slurp;
+use Pod::Usage;
+
+sub main::VERSION_MESSAGE {
+	print 'nscd LibreNMS extend v. ' . $VERSION . "\n";
+}
+
+sub main::HELP_MESSAGE {
+	pod2usage( -exitval => 255, -verbose => 2, -output => \*STDOUT, );
+}
+
+# maps the descriptions in the 'nscd configuration:' section to the key used for it
+my %server_keys = (
+	'server debug level'                  => 'debug_level',
+	'server runtime'                      => 'runtime',
+	'current number of threads'           => 'threads',
+	'maximum number of threads'           => 'max_threads',
+	'number of times clients had to wait' => 'client_waits',
+	'paranoia mode enabled'               => 'paranoia',
+	# glibc typo, the second is in case it ever gets fixed
+	'restart internal' => 'restart_interval',
+	'restart interval' => 'restart_interval',
+	'reload count'     => 'reload_count',
+);
+
+# maps the descriptions in the '<name> cache:' sections to the key used for it
+# 'check /etc/<file> for changes' varies per cache and is handled separately
+my %cache_keys = (
+	'cache is enabled'                          => 'enabled',
+	'cache is persistent'                       => 'persistent',
+	'cache is shared'                           => 'shared',
+	'suggested size'                            => 'suggested_size',
+	'total data pool size'                      => 'pool_total',
+	'used data pool size'                       => 'pool_used',
+	'seconds time to live for positive entries' => 'pos_ttl',
+	'seconds time to live for negative entries' => 'neg_ttl',
+	'cache hits on positive entries'            => 'pos_hits',
+	'cache hits on negative entries'            => 'neg_hits',
+	'cache misses on positive entries'          => 'pos_misses',
+	'cache misses on negative entries'          => 'neg_misses',
+	'cache hit rate'                            => 'hit_rate',
+	'current number of cached values'           => 'cached',
+	'maximum number of cached values'           => 'max_cached',
+	'maximum chain length searched'             => 'max_chain_len',
+	'number of delays on rdlock'                => 'rdlock_delays',
+	'number of delays on wrlock'                => 'wrlock_delays',
+	'memory allocations failed'                 => 'alloc_failed',
+);
+
+#gets the options
+my %opts;
+Getopt::Long::Configure( 'bundling', 'no_ignore_case' );
+GetOptions( \%opts, 'b', 'f=s', 'n=s', 'o=s', 'q', 'help', 'version' ) or exit 255;
+
+if ( $opts{version} ) {
+	main::VERSION_MESSAGE();
+	exit 0;
+}
+
+if ( $opts{help} ) {
+	main::VERSION_MESSAGE();
+	main::HELP_MESSAGE();
+}
+
+if ( $opts{q} && !defined( $opts{o} ) ) {
+	die('-q requires -o');
+}
+
+# initiate what will be returned
+my $to_return = {
+	error       => 0,
+	errorString => '',
+	version     => 1,
+	data        => { server => {}, caches => {} },
+};
+
+eval {
+	my $nscd_output;
+	if ( defined( $opts{f} ) ) {
+		$nscd_output = read_file( $opts{f} );
+	} else {
+		# nscd -g output is translated, so force it to be english
+		local $ENV{LC_ALL} = 'C';
+		# snmpd often has a PATH lacking the sbin dirs
+		local $ENV{PATH} = $ENV{PATH} . ':/usr/sbin:/sbin';
+		my $nscd = defined( $opts{n} ) ? $opts{n} : 'nscd';
+		$nscd_output = `$nscd -g 2>&1`;
+		# undef means it could not be executed at all, such as not being found
+		if ( !defined($nscd_output) ) {
+			die( 'Failed to run "' . $nscd . ' -g"... ' . $! );
+		}
+		if ( $? != 0 ) {
+			$nscd_output =~ s/\s+$//;
+			die( '"' . $nscd . ' -g" exited non-zero... ' . $nscd_output );
+		}
+	} ## end else [ if ( defined( $opts{f} ) ) ]
+
+	# hash ref for the section currently being parsed, undef till a header is seen
+	my $section;
+	# set to true for the server section so the right key map is used
+	my $in_server_section    = 0;
+	my $found_server_section = 0;
+	foreach my $line ( split( /\n/, $nscd_output ) ) {
+		if ( $line =~ /^nscd configuration:$/ ) {
+			$section              = $to_return->{data}{server};
+			$in_server_section    = 1;
+			$found_server_section = 1;
+			next;
+		} elsif ( $line =~ /^(\S+) cache:$/ ) {
+			$section                       = {};
+			$to_return->{data}{caches}{$1} = $section;
+			$in_server_section             = 0;
+			next;
+		}
+
+		# Lines are a right aligned value, two or more spaces, and the description.
+		# The runtime value is the only one that may contain spaces, such as
+		# '1d  3h  2m 14s', so it is matched first as a series of \d+[dhms].
+		if ( !defined($section) || $line !~ /^\s*((?:\d+[dhms]\s*)+|\S+)\s+(\S.*?)\s*$/ ) {
+			next;
+		}
+		my ( $value, $description ) = ( $1, $2 );
+		$value =~ s/\s+$//;
+
+		my $key;
+		if ($in_server_section) {
+			$key = $server_keys{$description};
+		} elsif ( $description =~ /^check \S+ for changes$/ ) {
+			$key = 'check_file';
+		} else {
+			$key = $cache_keys{$description};
+		}
+		if ( !defined($key) ) {
+			next;
+		}
+
+		if ( $key eq 'runtime' ) {
+			my %seconds_per = ( d => 86400, h => 3600, m => 60, s => 1 );
+			my $runtime     = 0;
+			while ( $value =~ /(\d+)([dhms])/g ) {
+				$runtime += $1 * $seconds_per{$2};
+			}
+			$value = $runtime;
+		} elsif ( $value eq 'yes' ) {
+			$value = 1;
+		} elsif ( $value eq 'no' ) {
+			$value = 0;
+		} elsif ( $value =~ /^(\d+)%?$/ ) {
+			$value = $1 + 0;
+		}
+		$section->{$key} = $value;
+	} ## end foreach my $line ( split( /\n/, $nscd_output ) )
+
+	if ( !$found_server_section ) {
+		die('Did not find "nscd configuration:" in the output. Not glibc nscd?');
+	}
+};
+if ($@) {
+	$to_return->{error}       = 1;
+	$to_return->{errorString} = $@;
+	$to_return->{errorString} =~ s/ at \S+ line \d+\.$//;
+	$to_return->{errorString} =~ s/\s+$//;
+	$to_return->{data} = {};
+}
+
+my $output = JSON->new->canonical(1)->encode($to_return) . "\n";
+
+if ( $opts{b} ) {
+	my $compressed_string;
+	gzip \$output => \$compressed_string or die("gzip failed... $GzipError");
+	my $compressed = encode_base64($compressed_string);
+	$compressed =~ s/\n//g;
+	$compressed = $compressed . "\n";
+	if ( length($compressed) < length($output) ) {
+		$output = $compressed;
+	}
+} ## end if ( $opts{b} )
+
+if ( defined( $opts{o} ) ) {
+	write_file( $opts{o}, { atomic => 1 }, $output );
+}
+
+if ( !$opts{q} ) {
+	print $output;
+}
+
+exit 0;
